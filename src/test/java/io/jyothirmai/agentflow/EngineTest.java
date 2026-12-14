@@ -86,6 +86,51 @@ class EngineTest {
     }
 
     @Test
+    void aTaskWaitsForAllOfItsParents() throws SQLException {
+        List<String> order = new ArrayList<>();
+        // "join" is listed first, so it runs last only because of its dependencies.
+        Workflow workflow = Workflow.named("diamond")
+                .task("join", c -> { order.add("join"); return ""; }, "left", "right")
+                .task("left", c -> { order.add("left"); return ""; }, "top")
+                .task("right", c -> { order.add("right"); return ""; }, "top")
+                .task("top", c -> { order.add("top"); return ""; })
+                .build();
+        UUID run = flow.start(workflow, null);
+        Worker worker = flow.worker(workflow);
+
+        worker.runOnce();
+        worker.runOnce();
+        assertEquals("BLOCKED 1", query("SELECT status || ' ' || remaining_parents FROM tasks WHERE name = 'join'"));
+        while (worker.runOnce()) {
+            // until idle
+        }
+
+        assertEquals(List.of("top", "left", "right", "join"), order);
+        assertEquals(RunStatus.SUCCEEDED, flow.status(run));
+    }
+
+    @Test
+    void aFailureSkipsEverythingBelowItButNotOtherBranches() throws SQLException {
+        Workflow workflow = Workflow.named("branches")
+                .task("a", c -> "")
+                .task("b", c -> { throw new IllegalStateException("bad"); }, "a")
+                .task("c", c -> "", "b")
+                .task("e", c -> "", "c", "d")
+                .task("d", c -> "")
+                .build();
+        UUID run = flow.start(workflow, null);
+        Worker worker = flow.worker(workflow);
+
+        while (worker.runOnce()) {
+            // until idle
+        }
+
+        assertEquals("a=SUCCEEDED,b=FAILED,c=SKIPPED,d=SUCCEEDED,e=SKIPPED",
+                query("SELECT string_agg(name || '=' || status, ',' ORDER BY name) FROM tasks"));
+        assertEquals(RunStatus.FAILED, flow.status(run));
+    }
+
+    @Test
     void theIdempotencyKeyNamesTheRunAndTask() {
         List<String> keys = new ArrayList<>();
         Workflow workflow = Workflow.named("keys").task("send", c -> { keys.add(c.idempotencyKey()); return null; })

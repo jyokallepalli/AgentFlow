@@ -1,18 +1,26 @@
 package io.jyothirmai.agentflow;
 
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Queue;
 
-/** A named set of tasks. Immutable once built. */
+/** A named graph of tasks, with no cycles. Immutable once built. */
 public final class Workflow {
     private final String name;
     private final Map<String, TaskHandler> tasks;
 
-    private Workflow(String name, Map<String, TaskHandler> tasks) {
+    private final Map<String, List<String>> parents;
+
+    private Workflow(String name, Map<String, TaskHandler> tasks, Map<String, List<String>> parents) {
         this.name = name;
         this.tasks = tasks;
+        this.parents = parents;
     }
 
     public static Builder named(String name) {
@@ -28,6 +36,11 @@ public final class Workflow {
         return tasks;
     }
 
+    /** The tasks that must succeed before this one can start. */
+    List<String> parentsOf(String taskName) {
+        return parents.get(taskName);
+    }
+
     private static String requireName(String name) {
         if (name == null || name.isBlank()) {
             throw new IllegalArgumentException("A name must not be blank");
@@ -39,16 +52,23 @@ public final class Workflow {
         private final String name;
         private final Map<String, TaskHandler> tasks = new LinkedHashMap<>();
 
+        private final Map<String, List<String>> parents = new LinkedHashMap<>();
+
         private Builder(String name) {
             this.name = name;
         }
 
-        public Builder task(String taskName, TaskHandler handler) {
+        /**
+         * Adds a task. It starts only after every task named in {@code dependsOn} has succeeded.
+         * Those tasks may be added before or after this one.
+         */
+        public Builder task(String taskName, TaskHandler handler, String... dependsOn) {
             requireName(taskName);
             Objects.requireNonNull(handler, "handler");
             if (tasks.putIfAbsent(taskName, handler) != null) {
                 throw new IllegalArgumentException("Duplicate task: " + taskName);
             }
+            parents.put(taskName, Arrays.stream(dependsOn).distinct().toList());
             return this;
         }
 
@@ -56,7 +76,47 @@ public final class Workflow {
             if (tasks.isEmpty()) {
                 throw new IllegalStateException("A workflow needs at least one task");
             }
-            return new Workflow(name, Collections.unmodifiableMap(new LinkedHashMap<>(tasks)));
+            rejectUnknownTasks();
+            rejectCycles();
+            return new Workflow(name, Collections.unmodifiableMap(new LinkedHashMap<>(tasks)),
+                    Map.copyOf(parents));
+        }
+
+        private void rejectUnknownTasks() {
+            parents.forEach((task, needed) -> {
+                for (String parent : needed) {
+                    if (!tasks.containsKey(parent)) {
+                        throw new IllegalStateException(task + " depends on an unknown task: " + parent);
+                    }
+                }
+            });
+        }
+
+        /** Topological sort (Kahn's algorithm): tasks that can never be reached are on or behind a cycle. */
+        private void rejectCycles() {
+            Map<String, Integer> waitingFor = new LinkedHashMap<>();
+            Map<String, List<String>> children = new LinkedHashMap<>();
+            Queue<String> ready = new ArrayDeque<>();
+            parents.forEach((task, needed) -> {
+                waitingFor.put(task, needed.size());
+                if (needed.isEmpty()) {
+                    ready.add(task);
+                }
+                needed.forEach(parent -> children.computeIfAbsent(parent, k -> new ArrayList<>()).add(task));
+            });
+            while (!ready.isEmpty()) {
+                String done = ready.remove();
+                waitingFor.remove(done);
+                for (String child : children.getOrDefault(done, List.of())) {
+                    if (waitingFor.merge(child, -1, Integer::sum) == 0) {
+                        ready.add(child);
+                    }
+                }
+            }
+            if (!waitingFor.isEmpty()) {
+                throw new IllegalStateException("These tasks can never start because of a cycle: "
+                        + String.join(", ", waitingFor.keySet()));
+            }
         }
     }
 }

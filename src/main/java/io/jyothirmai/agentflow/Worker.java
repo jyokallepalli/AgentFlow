@@ -1,5 +1,6 @@
 package io.jyothirmai.agentflow;
 
+import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
@@ -9,7 +10,7 @@ import java.util.UUID;
 import javax.sql.DataSource;
 
 /**
- * Takes pending tasks and runs them, one at a time.
+ * Takes tasks that are ready and runs them, one at a time.
  *
  * <p>No transaction is open while a task's code runs. Only one worker is supported so far.
  */
@@ -81,7 +82,7 @@ public final class Worker {
         });
     }
 
-    /** Saves a task's result and, if it was the last one, the run's result. */
+    /** In one transaction: saves the result, updates the tasks below it and, at the end, the run. */
     private void finish(Claim claim, String status, String output, String error) {
         UUID runId = claim.context().runId();
         Database.inTransaction(dataSource, connection -> {
@@ -101,12 +102,17 @@ public final class Worker {
                     throw new SQLException("Task " + claim.taskId() + " disappeared");
                 }
             }
+            if (status.equals("SUCCEEDED")) {
+                releaseChildren(connection, claim.taskId());
+            } else {
+                skipDescendants(connection, claim);
+            }
             try (PreparedStatement run = connection.prepareStatement("""
                     UPDATE workflow_runs SET updated_at = now(),
                         status = CASE WHEN EXISTS (SELECT 1 FROM tasks WHERE run_id = ? AND status = 'FAILED')
                                       THEN 'FAILED' ELSE 'SUCCEEDED' END
                     WHERE id = ?
-                      AND NOT EXISTS (SELECT 1 FROM tasks WHERE run_id = ? AND status IN ('PENDING', 'RUNNING'))
+                      AND NOT EXISTS (SELECT 1 FROM tasks WHERE run_id = ? AND status IN ('BLOCKED', 'PENDING', 'RUNNING'))
                     """)) {
                 run.setObject(1, runId);
                 run.setObject(2, runId);
@@ -115,5 +121,36 @@ public final class Worker {
             }
             return null;
         });
+    }
+
+    /** Counts one parent off each child; a child with none left becomes ready. */
+    private static void releaseChildren(Connection connection, long taskId) throws SQLException {
+        try (PreparedStatement update = connection.prepareStatement("""
+                UPDATE tasks SET remaining_parents = remaining_parents - 1,
+                    status = CASE WHEN remaining_parents = 1 THEN 'PENDING' ELSE status END,
+                    updated_at = now()
+                WHERE status = 'BLOCKED'
+                  AND id IN (SELECT child_id FROM task_dependencies WHERE parent_id = ?)
+                """)) {
+            update.setLong(1, taskId);
+            update.executeUpdate();
+        }
+    }
+
+    /** Marks everything below a failed task as skipped, however deep. */
+    private static void skipDescendants(Connection connection, Claim claim) throws SQLException {
+        try (PreparedStatement update = connection.prepareStatement("""
+                WITH RECURSIVE below (id) AS (
+                    SELECT child_id FROM task_dependencies WHERE parent_id = ?
+                    UNION
+                    SELECT d.child_id FROM task_dependencies d JOIN below b ON d.parent_id = b.id
+                )
+                UPDATE tasks SET status = 'SKIPPED', error = ?, updated_at = now()
+                WHERE status = 'BLOCKED' AND id IN (SELECT id FROM below)
+                """)) {
+            update.setLong(1, claim.taskId());
+            update.setString(2, "Skipped because " + claim.context().taskName() + " failed");
+            update.executeUpdate();
+        }
     }
 }

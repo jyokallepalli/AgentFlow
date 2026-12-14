@@ -45,14 +45,33 @@ public final class AgentFlow {
                 run.executeUpdate();
             }
             try (PreparedStatement task = connection.prepareStatement(
-                    "INSERT INTO tasks (run_id, name, idempotency_key) VALUES (?, ?, ?)")) {
+                    "INSERT INTO tasks (run_id, name, idempotency_key, status, remaining_parents) "
+                            + "VALUES (?, ?, ?, ?, ?)")) {
                 for (String name : workflow.tasks().keySet()) {
                     task.setObject(1, runId);
                     task.setString(2, name);
                     task.setString(3, runId + ":" + name);
+                    int parents = workflow.parentsOf(name).size();
+                    task.setString(4, parents == 0 ? "PENDING" : "BLOCKED");
+                    task.setInt(5, parents);
                     task.addBatch();
                 }
                 task.executeBatch();
+            }
+            try (PreparedStatement link = connection.prepareStatement("""
+                    INSERT INTO task_dependencies (parent_id, child_id)
+                    SELECT p.id, c.id FROM tasks p JOIN tasks c ON c.run_id = p.run_id
+                    WHERE p.run_id = ? AND p.name = ? AND c.name = ?
+                    """)) {
+                for (String child : workflow.tasks().keySet()) {
+                    for (String parent : workflow.parentsOf(child)) {
+                        link.setObject(1, runId);
+                        link.setString(2, parent);
+                        link.setString(3, child);
+                        link.addBatch();
+                    }
+                }
+                link.executeBatch();
             }
             return null;
         });
