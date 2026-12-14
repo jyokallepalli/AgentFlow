@@ -1,11 +1,11 @@
 package io.jyothirmai.agentflow;
 
+import com.zaxxer.hikari.HikariDataSource;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.SQLException;
 import java.time.Duration;
 import javax.sql.DataSource;
-import org.postgresql.ds.PGSimpleDataSource;
 
 /** A worker in its own process, for ChaosTest to kill. */
 public final class ChaosWorker {
@@ -13,10 +13,12 @@ public final class ChaosWorker {
     }
 
     public static void main(String[] args) {
-        PGSimpleDataSource dataSource = new PGSimpleDataSource();
-        dataSource.setUrl(args[0]);
-        dataSource.setUser(args[1]);
+        // A pool, because opening a new connection for every step would be most of the work.
+        HikariDataSource dataSource = new HikariDataSource();
+        dataSource.setJdbcUrl(args[0]);
+        dataSource.setUsername(args[1]);
         dataSource.setPassword(args[2]);
+        dataSource.setMaximumPoolSize(3);
         Duration lease = Duration.ofMillis(Long.parseLong(args[3]));
         long taskMillis = Long.parseLong(args[4]);
         new AgentFlow(dataSource).worker(workflow(dataSource, taskMillis)).lease(lease).run();

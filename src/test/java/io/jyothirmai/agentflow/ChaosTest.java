@@ -3,6 +3,7 @@ package io.jyothirmai.agentflow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.zaxxer.hikari.HikariDataSource;
 import java.io.File;
 import java.io.IOException;
 import java.net.URISyntaxException;
@@ -20,6 +21,7 @@ import java.util.stream.Collectors;
 import java.util.stream.Stream;
 import org.junit.jupiter.api.Test;
 import org.postgresql.ds.PGSimpleDataSource;
+import org.slf4j.LoggerFactory;
 import org.testcontainers.postgresql.PostgreSQLContainer;
 
 /**
@@ -165,7 +167,8 @@ class ChaosTest {
                 String.valueOf(taskMillis));
         // Only what a worker needs, and does not depend on how the test itself was started.
         builder.environment().put("CLASSPATH",
-                Stream.of(ChaosWorker.class, AgentFlow.class, PGSimpleDataSource.class)
+                Stream.of(ChaosWorker.class, AgentFlow.class, PGSimpleDataSource.class,
+                                HikariDataSource.class, LoggerFactory.class)
                         .map(ChaosTest::locationOf)
                         .distinct()
                         .collect(Collectors.joining(File.pathSeparator)));
