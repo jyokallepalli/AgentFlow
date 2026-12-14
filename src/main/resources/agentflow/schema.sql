@@ -14,10 +14,13 @@ CREATE TABLE IF NOT EXISTS tasks (
     name            TEXT        NOT NULL,
     status          TEXT        NOT NULL
                                 CHECK (status IN ('BLOCKED', 'PENDING', 'RUNNING',
-                                                  'SUCCEEDED', 'FAILED', 'SKIPPED')),
+                                                  'SUCCEEDED', 'DEAD', 'SKIPPED')),
     -- parents that have not succeeded yet; the task is BLOCKED until this reaches 0
     remaining_parents INT       NOT NULL CHECK (remaining_parents >= 0),
     attempts        INT         NOT NULL DEFAULT 0,
+    max_attempts    INT         NOT NULL CHECK (max_attempts >= 1),
+    -- a pending task is not taken before this time; a retry moves it into the future
+    run_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
     idempotency_key TEXT        NOT NULL UNIQUE,
     output          TEXT,
     error           TEXT,
@@ -32,4 +35,4 @@ CREATE TABLE IF NOT EXISTS task_dependencies (
     PRIMARY KEY (parent_id, child_id)
 );
 
-CREATE INDEX IF NOT EXISTS tasks_pending_idx ON tasks (id) WHERE status = 'PENDING';
+CREATE INDEX IF NOT EXISTS tasks_ready_idx ON tasks (run_at, id) WHERE status = 'PENDING';

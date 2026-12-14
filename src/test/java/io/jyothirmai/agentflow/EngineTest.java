@@ -76,6 +76,7 @@ class EngineTest {
         Workflow workflow = Workflow.named("broken")
                 .task("boom", c -> { throw new IllegalStateException("no disk"); })
                 .task("fine", c -> "done")
+                .retry("boom", new RetryPolicy(1, Duration.ZERO))
                 .build();
         UUID run = flow.start(workflow, null);
         Worker worker = flow.worker(workflow);
@@ -85,7 +86,7 @@ class EngineTest {
         }
 
         assertEquals(RunStatus.FAILED, flow.status(run));
-        assertEquals("FAILED java.lang.IllegalStateException: no disk",
+        assertEquals("DEAD java.lang.IllegalStateException: no disk",
                 query("SELECT status || ' ' || error FROM tasks WHERE name = 'boom'"));
         assertEquals("SUCCEEDED done", query("SELECT status || ' ' || output FROM tasks WHERE name = 'fine'"));
     }
@@ -122,6 +123,7 @@ class EngineTest {
                 .task("c", c -> "", "b")
                 .task("e", c -> "", "c", "d")
                 .task("d", c -> "")
+                .retry("b", new RetryPolicy(1, Duration.ZERO))
                 .build();
         UUID run = flow.start(workflow, null);
         Worker worker = flow.worker(workflow);
@@ -130,7 +132,7 @@ class EngineTest {
             // until idle
         }
 
-        assertEquals("a=SUCCEEDED,b=FAILED,c=SKIPPED,d=SUCCEEDED,e=SKIPPED",
+        assertEquals("a=SUCCEEDED,b=DEAD,c=SKIPPED,d=SUCCEEDED,e=SKIPPED",
                 query("SELECT string_agg(name || '=' || status, ',' ORDER BY name) FROM tasks"));
         assertEquals(RunStatus.FAILED, flow.status(run));
     }
@@ -165,6 +167,68 @@ class EngineTest {
         flow.migrate();
 
         assertEquals(RunStatus.RUNNING, flow.status(run));
+    }
+
+    @Test
+    void aFailedTaskIsTriedAgainWithTheSameKey() throws SQLException {
+        List<String> keys = new ArrayList<>();
+        Workflow workflow = Workflow.named("flaky")
+                .task("call", c -> {
+                    keys.add(c.idempotencyKey());
+                    if (keys.size() < 3) {
+                        throw new IllegalStateException("network");
+                    }
+                    return "ok";
+                })
+                .retry("call", new RetryPolicy(4, Duration.ZERO))
+                .build();
+        UUID run = flow.start(workflow, null);
+        Worker worker = flow.worker(workflow);
+
+        while (worker.runOnce()) {
+            // until idle
+        }
+
+        assertEquals(List.of(run + ":call", run + ":call", run + ":call"), keys);
+        assertEquals("SUCCEEDED 3", query("SELECT status || ' ' || attempts FROM tasks"));
+        assertEquals(RunStatus.SUCCEEDED, flow.status(run));
+    }
+
+    @Test
+    void afterTheLastTryTheTaskIsDeadAndWhatFollowsIsSkipped() throws SQLException {
+        Workflow workflow = Workflow.named("hopeless")
+                .task("a", c -> { throw new IllegalStateException("still bad"); })
+                .task("b", c -> "", "a")
+                .retry("a", new RetryPolicy(3, Duration.ZERO))
+                .build();
+        UUID run = flow.start(workflow, null);
+        Worker worker = flow.worker(workflow);
+
+        worker.runOnce();
+        worker.runOnce();
+        assertEquals(RunStatus.RUNNING, flow.status(run));
+        worker.runOnce();
+
+        assertFalse(worker.runOnce());
+        assertEquals("a=DEAD 3,b=SKIPPED 0",
+                query("SELECT string_agg(name || '=' || status || ' ' || attempts, ',' ORDER BY name) FROM tasks"));
+        assertEquals(RunStatus.FAILED, flow.status(run));
+    }
+
+    @Test
+    void aRetryIsNotTakenBeforeItsWaitIsOver() throws SQLException {
+        Workflow workflow = Workflow.named("patient")
+                .task("a", c -> { throw new IllegalStateException("later"); })
+                .retry("a", new RetryPolicy(2, Duration.ofMinutes(30)))
+                .build();
+        flow.start(workflow, null);
+        Worker worker = flow.worker(workflow);
+
+        worker.runOnce();
+
+        assertFalse(worker.runOnce());
+        assertEquals("PENDING true",
+                query("SELECT status || ' ' || (run_at > now() + INTERVAL '20 minutes')::text FROM tasks"));
     }
 
     @Test

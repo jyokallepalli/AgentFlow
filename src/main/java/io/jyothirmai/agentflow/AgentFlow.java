@@ -45,8 +45,8 @@ public final class AgentFlow {
                 run.executeUpdate();
             }
             try (PreparedStatement task = connection.prepareStatement(
-                    "INSERT INTO tasks (run_id, name, idempotency_key, status, remaining_parents) "
-                            + "VALUES (?, ?, ?, ?, ?)")) {
+                    "INSERT INTO tasks (run_id, name, idempotency_key, status, remaining_parents, max_attempts) "
+                            + "VALUES (?, ?, ?, ?, ?, ?)")) {
                 for (String name : workflow.tasks().keySet()) {
                     task.setObject(1, runId);
                     task.setString(2, name);
@@ -54,6 +54,7 @@ public final class AgentFlow {
                     int parents = workflow.parentsOf(name).size();
                     task.setString(4, parents == 0 ? "PENDING" : "BLOCKED");
                     task.setInt(5, parents);
+                    task.setInt(6, workflow.retryPolicyOf(name).maxAttempts());
                     task.addBatch();
                 }
                 task.executeBatch();

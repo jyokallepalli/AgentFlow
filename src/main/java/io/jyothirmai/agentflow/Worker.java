@@ -8,6 +8,7 @@ import java.time.Duration;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.ThreadLocalRandom;
 import javax.sql.DataSource;
 
 /**
@@ -20,7 +21,7 @@ public final class Worker implements Runnable {
     private static final System.Logger LOG = System.getLogger(Worker.class.getName());
     private static final Duration IDLE_WAIT = Duration.ofMillis(100);
 
-    private record Claim(long taskId, String workflow, TaskContext context) {
+    private record Claim(long taskId, String workflow, int attempt, int maxAttempts, TaskContext context) {
     }
 
     private final DataSource dataSource;
@@ -56,7 +57,7 @@ public final class Worker implements Runnable {
         }
     }
 
-    /** Runs the oldest pending task. Returns false when there was nothing to do. */
+    /** Runs the pending task that has been due the longest. Returns false when there was nothing to do. */
     public boolean runOnce() {
         Claim claim = claim();
         if (claim == null) {
@@ -64,7 +65,7 @@ public final class Worker implements Runnable {
         }
         TaskHandler handler = workflows.get(claim.workflow()).tasks().get(claim.context().taskName());
         if (handler == null) {
-            finish(claim, "FAILED", null, "No handler for task " + claim.context().taskName());
+            finish(claim, "DEAD", null, "No handler for task " + claim.context().taskName(), null);
             return true;
         }
         String output;
@@ -74,11 +75,21 @@ public final class Worker implements Runnable {
             if (e instanceof InterruptedException) {
                 Thread.currentThread().interrupt();
             }
-            finish(claim, "FAILED", null, e.toString());
+            retryOrGiveUp(claim, e.toString());
             return true;
         }
-        finish(claim, "SUCCEEDED", output, null);
+        finish(claim, "SUCCEEDED", output, null, null);
         return true;
+    }
+
+    private void retryOrGiveUp(Claim claim, String error) {
+        if (claim.attempt() >= claim.maxAttempts()) {
+            finish(claim, "DEAD", null, error, null);
+            return;
+        }
+        RetryPolicy policy = workflows.get(claim.workflow()).retryPolicyOf(claim.context().taskName());
+        Duration wait = policy.waitAfter(claim.attempt(), ThreadLocalRandom.current().nextDouble());
+        finish(claim, "PENDING", null, error, wait);
     }
 
     private Claim claim() {
@@ -88,10 +99,11 @@ public final class Worker implements Runnable {
                 WHERE r.id = tasks.run_id
                   AND tasks.id = (SELECT t.id FROM tasks t
                                   JOIN workflow_runs w ON w.id = t.run_id
-                                  WHERE t.status = 'PENDING' AND w.workflow = ANY (?)
-                                  ORDER BY t.id LIMIT 1
+                                  WHERE t.status = 'PENDING' AND t.run_at <= now() AND w.workflow = ANY (?)
+                                  ORDER BY t.run_at, t.id LIMIT 1
                                   FOR UPDATE OF t SKIP LOCKED)
-                RETURNING tasks.id, r.workflow, tasks.run_id, tasks.name, r.input, tasks.idempotency_key
+                RETURNING tasks.id, r.workflow, tasks.run_id, tasks.name, r.input, tasks.idempotency_key,
+                    tasks.attempts, tasks.max_attempts
                 """;
         return Database.inTransaction(dataSource, connection -> {
             try (PreparedStatement update = connection.prepareStatement(sql)) {
@@ -102,14 +114,18 @@ public final class Worker implements Runnable {
                     }
                     TaskContext context = new TaskContext(row.getObject(3, UUID.class),
                             row.getString(4), row.getString(5), row.getString(6));
-                    return new Claim(row.getLong(1), row.getString(2), context);
+                    return new Claim(row.getLong(1), row.getString(2), row.getInt(7), row.getInt(8), context);
                 }
             }
         });
     }
 
-    /** In one transaction: saves the result, updates the tasks below it and, at the end, the run. */
-    private void finish(Claim claim, String status, String output, String error) {
+    /**
+     * In one transaction: saves the result, updates the tasks below it and, at the end, the run.
+     *
+     * @param retryIn how long a task going back to PENDING must wait; null otherwise
+     */
+    private void finish(Claim claim, String status, String output, String error, Duration retryIn) {
         UUID runId = claim.context().runId();
         Database.inTransaction(dataSource, connection -> {
             // Locking the run makes "was that the last task?" safe once there are several workers.
@@ -119,23 +135,25 @@ public final class Worker implements Runnable {
                 lock.executeQuery().close();
             }
             try (PreparedStatement task = connection.prepareStatement(
-                    "UPDATE tasks SET status = ?, output = ?, error = ?, updated_at = now() WHERE id = ?")) {
+                    "UPDATE tasks SET status = ?, output = ?, error = ?, updated_at = now(), "
+                            + "run_at = now() + ? * INTERVAL '1 millisecond' WHERE id = ?")) {
                 task.setString(1, status);
                 task.setString(2, output);
                 task.setString(3, error);
-                task.setLong(4, claim.taskId());
+                task.setLong(4, retryIn == null ? 0 : retryIn.toMillis());
+                task.setLong(5, claim.taskId());
                 if (task.executeUpdate() != 1) {
                     throw new SQLException("Task " + claim.taskId() + " disappeared");
                 }
             }
             if (status.equals("SUCCEEDED")) {
                 releaseChildren(connection, claim.taskId());
-            } else {
+            } else if (status.equals("DEAD")) {
                 skipDescendants(connection, claim);
             }
             try (PreparedStatement run = connection.prepareStatement("""
                     UPDATE workflow_runs SET updated_at = now(),
-                        status = CASE WHEN EXISTS (SELECT 1 FROM tasks WHERE run_id = ? AND status = 'FAILED')
+                        status = CASE WHEN EXISTS (SELECT 1 FROM tasks WHERE run_id = ? AND status = 'DEAD')
                                       THEN 'FAILED' ELSE 'SUCCEEDED' END
                     WHERE id = ?
                       AND NOT EXISTS (SELECT 1 FROM tasks WHERE run_id = ? AND status IN ('BLOCKED', 'PENDING', 'RUNNING'))
@@ -175,7 +193,7 @@ public final class Worker implements Runnable {
                 WHERE status = 'BLOCKED' AND id IN (SELECT id FROM below)
                 """)) {
             update.setLong(1, claim.taskId());
-            update.setString(2, "Skipped because " + claim.context().taskName() + " failed");
+            update.setString(2, "Skipped because " + claim.context().taskName() + " is dead");
             update.executeUpdate();
         }
     }

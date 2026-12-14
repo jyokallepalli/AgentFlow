@@ -17,10 +17,14 @@ public final class Workflow {
 
     private final Map<String, List<String>> parents;
 
-    private Workflow(String name, Map<String, TaskHandler> tasks, Map<String, List<String>> parents) {
+    private final Map<String, RetryPolicy> retries;
+
+    private Workflow(String name, Map<String, TaskHandler> tasks, Map<String, List<String>> parents,
+            Map<String, RetryPolicy> retries) {
         this.name = name;
         this.tasks = tasks;
         this.parents = parents;
+        this.retries = retries;
     }
 
     public static Builder named(String name) {
@@ -34,6 +38,10 @@ public final class Workflow {
     /** Task names to handlers, in the order they were added. */
     Map<String, TaskHandler> tasks() {
         return tasks;
+    }
+
+    RetryPolicy retryPolicyOf(String taskName) {
+        return retries.getOrDefault(taskName, RetryPolicy.DEFAULT);
     }
 
     /** The tasks that must succeed before this one can start. */
@@ -54,6 +62,8 @@ public final class Workflow {
 
         private final Map<String, List<String>> parents = new LinkedHashMap<>();
 
+        private final Map<String, RetryPolicy> retries = new LinkedHashMap<>();
+
         private Builder(String name) {
             this.name = name;
         }
@@ -72,14 +82,25 @@ public final class Workflow {
             return this;
         }
 
+        /** Replaces {@link RetryPolicy#DEFAULT} for one task. */
+        public Builder retry(String taskName, RetryPolicy policy) {
+            retries.put(requireName(taskName), Objects.requireNonNull(policy, "policy"));
+            return this;
+        }
+
         public Workflow build() {
             if (tasks.isEmpty()) {
                 throw new IllegalStateException("A workflow needs at least one task");
             }
             rejectUnknownTasks();
+            for (String taskName : retries.keySet()) {
+                if (!tasks.containsKey(taskName)) {
+                    throw new IllegalStateException("Retry policy for an unknown task: " + taskName);
+                }
+            }
             rejectCycles();
             return new Workflow(name, Collections.unmodifiableMap(new LinkedHashMap<>(tasks)),
-                    Map.copyOf(parents));
+                    Map.copyOf(parents), Map.copyOf(retries));
         }
 
         private void rejectUnknownTasks() {
