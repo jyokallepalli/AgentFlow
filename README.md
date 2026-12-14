@@ -113,6 +113,3 @@ The report is written to `target/chaos-report.txt`.
 - Changing a workflow does not change runs already started. A removed or renamed task becomes `DEAD`.
 - No cancelling, scheduling, priorities or user interface.
 - The kill test does not cover lost database connections, and a frozen worker is simulated rather than frozen.
-
-## Compared with Temporal
-[Temporal](https://temporal.io) is a mature platform: workflows are ordinary code with branches, loops and timers, rebuilt after a crash by replaying their history, and it runs as its own service. AgentFlow has a fixed task graph and is only a library over PostgreSQL. It was built to understand claiming, leases, retries and recovery, not to replace such a tool.
