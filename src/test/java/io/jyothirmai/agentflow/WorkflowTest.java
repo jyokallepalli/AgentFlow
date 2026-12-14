@@ -1,0 +1,15 @@
+package io.jyothirmai.agentflow;
+
+import static org.junit.jupiter.api.Assertions.assertThrows;
+
+import org.junit.jupiter.api.Test;
+
+class WorkflowTest {
+    @Test
+    void rejectsDefinitionsThatCannotRun() {
+        assertThrows(IllegalArgumentException.class, () -> Workflow.named(" "));
+        assertThrows(IllegalStateException.class, () -> Workflow.named("empty").build());
+        assertThrows(IllegalArgumentException.class,
+                () -> Workflow.named("twice").task("a", c -> "").task("a", c -> ""));
+    }
+}
