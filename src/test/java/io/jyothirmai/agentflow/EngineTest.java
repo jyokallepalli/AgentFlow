@@ -2,14 +2,19 @@ package io.jyothirmai.agentflow;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 
 import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
@@ -160,6 +165,67 @@ class EngineTest {
         flow.migrate();
 
         assertEquals(RunStatus.RUNNING, flow.status(run));
+    }
+
+    @Test
+    void aWorkerSkipsATaskThatAnotherWorkerIsClaiming() throws SQLException {
+        List<String> ran = new ArrayList<>();
+        Workflow workflow = Workflow.named("two")
+                .task("first", c -> { ran.add("first"); return ""; })
+                .task("second", c -> { ran.add("second"); return ""; })
+                .build();
+        flow.start(workflow, null);
+
+        try (Connection other = dataSource.getConnection(); Statement s = other.createStatement()) {
+            other.setAutoCommit(false);
+            // Stands in for a second worker that is half way through claiming "first".
+            s.executeQuery("SELECT id FROM tasks WHERE name = 'first' FOR UPDATE").close();
+
+            // Without SKIP LOCKED this would wait for the lock and time out.
+            assertTimeoutPreemptively(Duration.ofSeconds(5), () -> flow.worker(workflow).runOnce());
+
+            other.rollback();
+        }
+        assertEquals(List.of("second"), ran);
+    }
+
+    @Test
+    void manyWorkersRunEveryTaskExactlyOnce() throws Exception {
+        Map<String, AtomicInteger> executions = new ConcurrentHashMap<>();
+        TaskHandler count = c -> {
+            executions.computeIfAbsent(c.idempotencyKey(), k -> new AtomicInteger()).incrementAndGet();
+            return "";
+        };
+        Workflow workflow = Workflow.named("load")
+                .task("top", count)
+                .task("left", count, "top")
+                .task("right", count, "top")
+                .task("join", count, "left", "right")
+                .build();
+        for (int i = 0; i < 50; i++) {
+            flow.start(workflow, null);
+        }
+
+        List<Thread> workers = new ArrayList<>();
+        for (int i = 0; i < 8; i++) {
+            workers.add(Thread.ofPlatform().start(flow.worker(workflow)));
+        }
+        try {
+            long deadline = System.nanoTime() + Duration.ofSeconds(60).toNanos();
+            while (!query("SELECT count(*) FROM workflow_runs WHERE status = 'RUNNING'").equals("0")
+                    && System.nanoTime() < deadline) {
+                Thread.sleep(100);
+            }
+        } finally {
+            workers.forEach(Thread::interrupt);
+            for (Thread worker : workers) {
+                worker.join();
+            }
+        }
+
+        assertEquals("50", query("SELECT count(*) FROM workflow_runs WHERE status = 'SUCCEEDED'"));
+        assertEquals(200, executions.size());
+        assertEquals(List.of(), executions.entrySet().stream().filter(e -> e.getValue().get() != 1).toList());
     }
 
     private static String query(String sql) throws SQLException {

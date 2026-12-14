@@ -4,17 +4,22 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.time.Duration;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.UUID;
 import javax.sql.DataSource;
 
 /**
- * Takes tasks that are ready and runs them, one at a time.
+ * Takes tasks that are ready and runs them, one at a time. Many workers, in one process or in many,
+ * can share a database.
  *
- * <p>No transaction is open while a task's code runs. Only one worker is supported so far.
+ * <p>No transaction is open while a task's code runs.
  */
-public final class Worker {
+public final class Worker implements Runnable {
+    private static final System.Logger LOG = System.getLogger(Worker.class.getName());
+    private static final Duration IDLE_WAIT = Duration.ofMillis(100);
+
     private record Claim(long taskId, String workflow, TaskContext context) {
     }
 
@@ -26,6 +31,27 @@ public final class Worker {
         for (Workflow workflow : definitions) {
             if (workflows.putIfAbsent(workflow.name(), workflow) != null) {
                 throw new IllegalArgumentException("Duplicate workflow: " + workflow.name());
+            }
+        }
+    }
+
+    /** Keeps running tasks until the thread is interrupted, pausing while there is nothing to do. */
+    @Override
+    public void run() {
+        while (!Thread.currentThread().isInterrupted()) {
+            boolean worked = false;
+            try {
+                worked = runOnce();
+            } catch (RuntimeException e) {
+                // A short database outage must not stop the worker for good.
+                LOG.log(System.Logger.Level.WARNING, "Worker will try again", e);
+            }
+            if (!worked) {
+                try {
+                    Thread.sleep(IDLE_WAIT);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
             }
         }
     }
@@ -64,7 +90,7 @@ public final class Worker {
                                   JOIN workflow_runs w ON w.id = t.run_id
                                   WHERE t.status = 'PENDING' AND w.workflow = ANY (?)
                                   ORDER BY t.id LIMIT 1
-                                  FOR UPDATE OF t)
+                                  FOR UPDATE OF t SKIP LOCKED)
                 RETURNING tasks.id, r.workflow, tasks.run_id, tasks.name, r.input, tasks.idempotency_key
                 """;
         return Database.inTransaction(dataSource, connection -> {
