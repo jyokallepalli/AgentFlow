@@ -14,6 +14,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
@@ -232,6 +233,71 @@ class EngineTest {
     }
 
     @Test
+    void aWorkerThatLostItsLeaseCannotSaveItsResult() throws SQLException {
+        AtomicInteger calls = new AtomicInteger();
+        Workflow[] workflow = new Workflow[1];
+        workflow[0] = Workflow.named("zombie")
+                .task("slow", c -> {
+                    if (calls.incrementAndGet() > 1) {
+                        return "fresh";
+                    }
+                    // Stands in for a long freeze: the lease runs out and a second worker takes over.
+                    execute("UPDATE tasks SET lease_until = now() - INTERVAL '1 second' WHERE name = 'slow'");
+                    flow.worker(workflow[0]).runOnce();
+                    return "stale";
+                })
+                .task("after", c -> "", "slow")
+                .build();
+        UUID run = flow.start(workflow[0], null);
+
+        flow.worker(workflow[0]).runOnce();
+
+        assertEquals("SUCCEEDED fresh 2",
+                query("SELECT status || ' ' || output || ' ' || attempts FROM tasks WHERE name = 'slow'"));
+        assertEquals("PENDING 0",
+                query("SELECT status || ' ' || remaining_parents FROM tasks WHERE name = 'after'"));
+        assertEquals(RunStatus.RUNNING, flow.status(run));
+    }
+
+    @Test
+    void theHeartbeatKeepsALongTaskWithItsWorker() throws Exception {
+        CountDownLatch started = new CountDownLatch(1);
+        Workflow workflow = Workflow.named("long")
+                .task("work", c -> {
+                    started.countDown();
+                    Thread.sleep(2500);
+                    return "";
+                })
+                .build();
+        flow.start(workflow, null);
+        Thread first = Thread.ofPlatform().start(() -> flow.worker(workflow).lease(Duration.ofSeconds(1)).runOnce());
+        started.await();
+
+        Thread.sleep(1800);
+        assertFalse(flow.worker(workflow).runOnce());
+
+        first.join();
+        assertEquals("SUCCEEDED 1", query("SELECT status || ' ' || attempts FROM tasks"));
+    }
+
+    @Test
+    void aTaskThatLosesItsWorkerOnTheLastTryIsDead() throws SQLException {
+        Workflow workflow = Workflow.named("poison")
+                .task("crash", c -> {
+                    throw new AssertionError("must not run");
+                })
+                .retry("crash", new RetryPolicy(1, Duration.ZERO))
+                .build();
+        UUID run = flow.start(workflow, null);
+        execute("UPDATE tasks SET status = 'RUNNING', attempts = 1, lease_until = now() - INTERVAL '1 second'");
+
+        flow.worker(workflow).runOnce();
+
+        assertEquals("DEAD", query("SELECT status FROM tasks"));
+        assertEquals(RunStatus.FAILED, flow.status(run));
+    }
+
+    @Test
     void aWorkerSkipsATaskThatAnotherWorkerIsClaiming() throws SQLException {
         List<String> ran = new ArrayList<>();
         Workflow workflow = Workflow.named("two")
@@ -290,6 +356,12 @@ class EngineTest {
         assertEquals("50", query("SELECT count(*) FROM workflow_runs WHERE status = 'SUCCEEDED'"));
         assertEquals(200, executions.size());
         assertEquals(List.of(), executions.entrySet().stream().filter(e -> e.getValue().get() != 1).toList());
+    }
+
+    private static void execute(String sql) throws SQLException {
+        try (Connection c = dataSource.getConnection(); Statement s = c.createStatement()) {
+            s.execute(sql);
+        }
     }
 
     private static String query(String sql) throws SQLException {

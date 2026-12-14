@@ -21,6 +21,11 @@ CREATE TABLE IF NOT EXISTS tasks (
     max_attempts    INT         NOT NULL CHECK (max_attempts >= 1),
     -- a pending task is not taken before this time; a retry moves it into the future
     run_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
+    -- who is running the task, and until when it is theirs unless the heartbeat renews it
+    lease_owner     TEXT,
+    lease_until     TIMESTAMPTZ,
+    -- goes up on every claim; only the latest claim may save a result
+    fencing_token   BIGINT      NOT NULL DEFAULT 0,
     idempotency_key TEXT        NOT NULL UNIQUE,
     output          TEXT,
     error           TEXT,
@@ -36,3 +41,5 @@ CREATE TABLE IF NOT EXISTS task_dependencies (
 );
 
 CREATE INDEX IF NOT EXISTS tasks_ready_idx ON tasks (run_at, id) WHERE status = 'PENDING';
+
+CREATE INDEX IF NOT EXISTS tasks_lease_idx ON tasks (lease_until) WHERE status = 'RUNNING';
